@@ -354,11 +354,72 @@ where
 // it always closes the session (and releases the advisory lock), even on panic.
 const UPDATE_LOCK: i64 = 0x6d65696c695f7570;
 const INDEX_NAMES: [&str; 4] = ["books", "authors", "sequences", "genres"];
+const GENERATION_INDEX: &str = "catalog_index_state";
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Serialize, serde::Deserialize)]
+struct IndexedGeneration {
+    id: String,
+    generation: i64,
+}
 
 fn is_staging_uid(uid: &str) -> bool {
     INDEX_NAMES
         .iter()
+        .chain(std::iter::once(&GENERATION_INDEX))
         .any(|name| uid == format!("{name}_new") || uid.starts_with(&format!("{name}_new_")))
+}
+
+async fn read_indexed_generation(client: &MeiliClient) -> Result<Option<i64>, BoxError> {
+    match client
+        .index(GENERATION_INDEX)
+        .get_document::<IndexedGeneration>("published")
+        .await
+    {
+        Ok(doc) => Ok(Some(doc.generation)),
+        Err(MeiliError::Meilisearch(err))
+            if matches!(
+                err.error_code,
+                ErrorCode::IndexNotFound | ErrorCode::DocumentNotFound
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(boxed(err)),
+    }
+}
+
+async fn prepare_generation_marker(
+    client: &MeiliClient,
+    staging_uid: &str,
+    generation: i64,
+) -> Result<(), BoxError> {
+    match client.get_index(GENERATION_INDEX).await {
+        Ok(_) => (),
+        Err(MeiliError::Meilisearch(err)) if err.error_code == ErrorCode::IndexNotFound => {
+            let task = client
+                .create_index(GENERATION_INDEX, Some("id"))
+                .await
+                .map_err(boxed)?;
+            wait_for_meili_task(task, client, "create catalog generation index").await?;
+        }
+        Err(err) => return Err(boxed(err)),
+    }
+    let task = client
+        .create_index(staging_uid, Some("id"))
+        .await
+        .map_err(boxed)?;
+    wait_for_meili_task(task, client, "create staging generation index").await?;
+    let marker = IndexedGeneration {
+        id: "published".into(),
+        generation,
+    };
+    let task = client
+        .index(staging_uid)
+        .add_or_update(&[marker], Some("id"))
+        .await
+        .map_err(boxed)?;
+    wait_for_meili_task(task, client, "write staging catalog generation").await
 }
 
 async fn clean_stale_indexes(client: &MeiliClient) -> Result<(), BoxError> {
@@ -389,8 +450,8 @@ async fn build_generation(
     connection: &mut deadpool_postgres::ClientWrapper,
     client: &MeiliClient,
     staging: &[String],
-) -> Result<Vec<IndexRunResult>, BoxError> {
-    clean_stale_indexes(client).await?;
+    catch_up_only: bool,
+) -> Result<Option<Vec<IndexRunResult>>, BoxError> {
     let transaction = connection
         .build_transaction()
         .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
@@ -398,6 +459,29 @@ async fn build_generation(
         .start()
         .await
         .map_err(boxed)?;
+    // Read the watermark from the *same* repeatable-read snapshot as the data.
+    // Before the first library updater run the bootstrap table may not exist.
+    let has_log: bool = transaction
+        .query_one("SELECT to_regclass('catalog_updates') IS NOT NULL", &[])
+        .await
+        .map_err(boxed)?
+        .get(0);
+    let generation: i64 = if has_log {
+        transaction.query_one(
+            "SELECT COALESCE(MAX(c.id), 0) FROM catalog_updates c JOIN sources s ON s.id = c.source WHERE s.name = 'flibusta' AND c.status = 'success'",
+            &[],
+        ).await.map_err(boxed)?.get(0)
+    } else {
+        0
+    };
+    if catch_up_only && read_indexed_generation(client).await? == Some(generation) {
+        return Ok(None);
+    }
+    match tokio::time::timeout(CLEANUP_TIMEOUT, clean_stale_indexes(client)).await {
+        Ok(Ok(())) => (),
+        Ok(Err(err)) => log::warn!("Stale staging cleanup incomplete: {err}"),
+        Err(_) => log::warn!("Stale staging cleanup timed out; will retry on next reindex"),
+    }
     // query_raw can remain active while we wait on Meilisearch HTTP. Give each
     // streaming statement the whole run budget, not the short session default.
     let timeout_ms = config::CONFIG.update_timeout_secs.saturating_mul(1000);
@@ -415,24 +499,29 @@ async fn build_generation(
         update_model::<Genre>(&transaction, client, &staging[3]).await?,
     ];
     transaction.commit().await.map_err(boxed)?;
+    prepare_generation_marker(client, &staging[INDEX_NAMES.len()], generation).await?;
+    // The search indexes and their watermark move together in one Meili task.
     let swaps = generation_swaps(staging);
     let task = client.swap_indexes(&swaps).await.map_err(boxed)?;
     wait_for_meili_task(task, client, "swap_indexes (all indexes)").await?;
-    Ok(INDEX_NAMES
-        .iter()
-        .zip(counts)
-        .map(|(name, count)| IndexRunResult {
-            index: (*name).to_string(),
-            success: true,
-            document_count: Some(count),
-            error: None,
-        })
-        .collect())
+    Ok(Some(
+        INDEX_NAMES
+            .iter()
+            .zip(counts)
+            .map(|(name, count)| IndexRunResult {
+                index: (*name).to_string(),
+                success: true,
+                document_count: Some(count),
+                error: None,
+            })
+            .collect(),
+    ))
 }
 
 fn generation_swaps(staging: &[String]) -> Vec<SwapIndexes> {
     INDEX_NAMES
         .iter()
+        .chain(std::iter::once(&GENERATION_INDEX))
         .zip(staging)
         .map(|(live, new)| SwapIndexes {
             indexes: ((*live).to_string(), new.clone()),
@@ -450,11 +539,13 @@ mod swap_regression_tests {
     fn generation_swap_preserves_all_live_uids_without_rename() {
         let staging: Vec<_> = INDEX_NAMES
             .iter()
+            .chain(std::iter::once(&GENERATION_INDEX))
             .map(|name| format!("{name}_new_123_456"))
             .collect();
         let payload = serde_json::to_value(generation_swaps(&staging)).unwrap();
         let expected: Vec<_> = INDEX_NAMES
             .iter()
+            .chain(std::iter::once(&GENERATION_INDEX))
             .zip(&staging)
             .map(|(live, new)| serde_json::json!({"indexes": [live, new]}))
             .collect();
@@ -465,6 +556,21 @@ mod swap_regression_tests {
 pub async fn update(
     pool: Pool,
     meili_client: MeiliClient,
+) -> Result<RunResult, Box<dyn std::error::Error>> {
+    run_update(pool, meili_client, false).await
+}
+
+pub async fn catch_up(
+    pool: Pool,
+    meili_client: MeiliClient,
+) -> Result<RunResult, Box<dyn std::error::Error>> {
+    run_update(pool, meili_client, true).await
+}
+
+async fn run_update(
+    pool: Pool,
+    meili_client: MeiliClient,
+    catch_up_only: bool,
 ) -> Result<RunResult, Box<dyn std::error::Error>> {
     log::info!("Start update...");
 
@@ -497,16 +603,18 @@ pub async fn update(
         .get(0);
     let staging: Vec<_> = INDEX_NAMES
         .iter()
+        .chain(std::iter::once(&GENERATION_INDEX))
         .map(|name| format!("{name}_new_{started_at_unix}_{run_id}"))
         .collect();
     let remaining = timeout.saturating_sub(started.elapsed());
     let result = tokio::time::timeout(
         remaining,
-        build_generation(&mut connection, &meili_client, &staging),
+        build_generation(&mut connection, &meili_client, &staging, catch_up_only),
     )
     .await;
     let (outcome, error, indices) = match result {
-        Ok(Ok(indices)) => ("success", None, indices),
+        Ok(Ok(Some(indices))) => ("success", None, indices),
+        Ok(Ok(None)) => ("up_to_date", None, Vec::new()),
         Ok(Err(err)) => ("failed", Some(err.to_string()), Vec::new()),
         Err(_) => (
             "timeout",
@@ -516,10 +624,18 @@ pub async fn update(
     };
     // Keep the lock through cleanup, including after timeout. Failed HTTP/task
     // waits can leave queued tasks; deletion follows them in Meili's task queue.
-    for uid in &staging {
-        if let Err(err) = delete_index_if_exists(&meili_client, uid).await {
-            log::error!("Failed to clean staging index {uid}: {err}");
-        }
+    if outcome != "up_to_date"
+        && tokio::time::timeout(CLEANUP_TIMEOUT, async {
+            for uid in &staging {
+                if let Err(err) = delete_index_if_exists(&meili_client, uid).await {
+                    log::error!("Failed to clean staging index {uid}: {err}");
+                }
+            }
+        })
+        .await
+        .is_err()
+    {
+        log::warn!("Staging cleanup timed out; leftovers will be cleaned on next reindex");
     }
     Ok(RunResult {
         started_at_unix,
@@ -570,6 +686,7 @@ mod tests {
         for uid in [
             "books_new",
             "authors_new_123_456",
+            "catalog_index_state_new_123_456",
             "sequences_new_1",
             "genres_new_2",
         ] {
@@ -578,6 +695,7 @@ mod tests {
         for uid in [
             "books",
             "authors",
+            "catalog_index_state",
             "books_news",
             "other_new_1",
             "my_books_new_1",

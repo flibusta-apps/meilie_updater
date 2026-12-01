@@ -101,11 +101,21 @@ async fn update(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl 
         return resp;
     }
 
+    if schedule_update(state, false) {
+        (StatusCode::ACCEPTED, "Update started")
+    } else {
+        (StatusCode::ACCEPTED, "Update rerun queued")
+    }
+}
+
+fn schedule_update(state: Arc<AppState>, mut catch_up_only: bool) -> bool {
     {
         let mut scheduling = state.scheduling.lock().unwrap_or_else(|p| p.into_inner());
         if scheduling.running {
-            scheduling.rerun_requested = true;
-            return (StatusCode::ACCEPTED, "Update rerun queued");
+            if !catch_up_only {
+                scheduling.rerun_requested = true;
+            }
+            return false;
         }
         scheduling.running = true;
     }
@@ -118,7 +128,13 @@ async fn update(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl 
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            let result = (state.runner)(state.pool.clone(), state.meili_client.clone()).await;
+            let result = if catch_up_only {
+                updater::catch_up(state.pool.clone(), state.meili_client.clone())
+                    .await
+                    .map_err(|err| err.to_string())
+            } else {
+                (state.runner)(state.pool.clone(), state.meili_client.clone()).await
+            };
             let run = result.unwrap_or_else(|err| updater::RunResult {
                 started_at_unix,
                 duration_ms: started.elapsed().as_millis() as u64,
@@ -127,17 +143,24 @@ async fn update(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl 
                 indices: Vec::new(),
             });
             let busy = run.outcome == "busy";
-            log::info!("Update run completed: {:?}", run);
-            *state.last_run.lock().unwrap_or_else(|p| p.into_inner()) = Some(run);
+            if run.outcome != "up_to_date" && !(catch_up_only && busy) {
+                if catch_up_only && run.error.is_some() {
+                    log::error!("Catalog catch-up {}: {:?}", run.outcome, run.error);
+                } else {
+                    log::info!("Update run completed: {:?}", run);
+                }
+                *state.last_run.lock().unwrap_or_else(|p| p.into_inner()) = Some(run);
+            }
             // A different replica owns the lock: retain this accepted trigger
             // and retry, rather than silently dropping it. Never spin hot.
-            if busy {
+            if busy && !catch_up_only {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
             let mut scheduling = state.scheduling.lock().unwrap_or_else(|p| p.into_inner());
             if scheduling.rerun_requested {
                 scheduling.rerun_requested = false;
+                catch_up_only = false;
                 continue;
             }
             // Disarm before releasing the mutex: a new request can then start
@@ -148,7 +171,7 @@ async fn update(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl 
         }
     });
 
-    (StatusCode::ACCEPTED, "Update started")
+    true
 }
 
 async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -208,6 +231,17 @@ async fn main() {
         pool,
         meili_client,
         runner: default_runner(),
+    });
+
+    let catch_up_state = Arc::clone(&app_state);
+    tokio::spawn(async move {
+        loop {
+            schedule_update(Arc::clone(&catch_up_state), true);
+            tokio::time::sleep(Duration::from_secs(
+                config::CONFIG.catalog_poll_interval_secs,
+            ))
+            .await;
+        }
     });
 
     let app = build_router(app_state);

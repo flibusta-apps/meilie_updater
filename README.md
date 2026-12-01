@@ -1,9 +1,8 @@
 # meilie_updater
 
-`meilie_updater` is an HTTP-triggered background job service. It is **not** a
-CLI tool: it runs as a long-lived web server (built with `axum`) that, when
-triggered, reads books/authors/sequences/genres from PostgreSQL and reindexes
-them into Meilisearch.
+`meilie_updater` is a background indexing service. It reads books, authors,
+sequences and genres from PostgreSQL and reindexes them into Meilisearch on
+request or when its periodic check discovers a newer catalog generation.
 
 The server listens on port `8080`.
 
@@ -35,15 +34,26 @@ replace the previous result, rather than leaving an old success visible.
 
 Each run holds a dedicated PostgreSQL session advisory lock, builds all four
 indexes sequentially from one read-only REPEATABLE READ transaction, validates
-them, and publishes with a single atomic multi-index swap. Staging UIDs include
-a run ID; only the known `books/authors/sequences/genres_new` and `_new_*`
-names are cleaned while holding the lock. All replicas sharing these Meili
+them, and publishes them together with the internal `catalog_index_state`
+watermark index in a single atomic multi-index swap. Staging UIDs include
+a run ID; cleanup only touches `_new` and `_new_*` variants of owned index
+names. All replicas sharing these Meili
 indexes must use the same PostgreSQL database and this locking protocol; stop
 old-version workers before upgrading. Failures before publication swap nothing.
 A timeout/network failure while waiting for the swap may have an unknown
-publication outcome, but the swap itself still publishes all four or none.
+publication outcome, but the swap itself still publishes all indexes and the
+watermark together or none of them.
 Own staging indexes are cleaned on success/failure/timeout; crash leftovers are
-removed on the next run. Cleanup is best effort and may extend the run budget.
+retried on the next reindex. Pre- and post-run cleanup are best effort, with a
+30-second wall-clock deadline each; post-run cleanup may extend the build budget.
+
+On startup and periodically, the updater compares the `flibusta` catalog's
+latest successful `catalog_updates.id` (read in the same snapshot as the catalog)
+with the published Meilisearch watermark. A mismatch or missing watermark
+triggers indexing; successful `/update` requests also advance the watermark.
+The PostgreSQL role needs `SELECT` on `catalog_updates` and `sources`.
+Before the first catalog publication (or bootstrap of `catalog_updates`), the
+generation is `0`. The webhook remains an acceleration path, not a requirement.
 
 ### `GET /health`
 
@@ -74,6 +84,7 @@ does **not** panic on startup if they're missing:
 |-----------------------------|---------------------------------------------------------------|-----------|
 | `STATEMENT_TIMEOUT_MS`      | Postgres session default; snapshot streaming overrides it to the run budget | `300000` |
 | `UPDATE_TIMEOUT_SECS`      | Build/publish budget (cleanup can extend this) | `10800` |
+| `CATALOG_POLL_INTERVAL_SECS` | Delay between catalog generation checks, in seconds | `300` |
 | `POOL_MAX_SIZE`             | Maximum number of connections in the Postgres pool             | `8`       |
 | `POOL_WAIT_TIMEOUT_SECS`    | Max time to wait for a free pool connection                    | `5`       |
 | `POOL_CREATE_TIMEOUT_SECS`  | Max time to wait when creating a new pool connection            | `5`       |
