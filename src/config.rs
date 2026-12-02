@@ -39,6 +39,8 @@ pub struct Config {
     pub meili_request_timeout_secs: u64,
     /// Timeout of the whole update run. Env: `UPDATE_TIMEOUT_SECS`, default `10800` (3h).
     pub update_timeout_secs: u64,
+    /// Interval between durable catalog-generation checks (first check at startup).
+    pub catalog_poll_interval_secs: u64,
     /// Maximum allowed shrink of an index (0..=1) relative to the live one.
     /// Env: `MAX_SHRINK_RATIO`, default `0.5`.
     pub max_shrink_ratio: f64,
@@ -105,6 +107,10 @@ impl Config {
         if meili_request_timeout_secs == 0 {
             return Err("MEILI_REQUEST_TIMEOUT_SECS must be greater than 0".to_string());
         }
+        let catalog_poll_interval_secs = parsed_or(&get, "CATALOG_POLL_INTERVAL_SECS", 300u64)?;
+        if catalog_poll_interval_secs == 0 {
+            return Err("CATALOG_POLL_INTERVAL_SECS must be greater than 0".into());
+        }
 
         let max_shrink_ratio: f64 = parsed_or(&get, "MAX_SHRINK_RATIO", 0.5)?;
         if !(0.0..=1.0).contains(&max_shrink_ratio) {
@@ -125,6 +131,7 @@ impl Config {
         };
 
         Ok(Config {
+            catalog_poll_interval_secs,
             api_key,
 
             sentry_dsn: required(&get, "SENTRY_DSN")?,
