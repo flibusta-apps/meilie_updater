@@ -30,7 +30,7 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter"]}
 tower-http = { version = "0.7.1", features = ["trace"] }
 log = "0.4.26"
 tokio-postgres = { version = "0.7.13", features = ["with-chrono-0_4"] }
-deadpool-postgres = "0.14.1"
+deadpool-postgres = "0.15.0"
 meilisearch-sdk = "0.33.0"
 futures = "0.3.31"
 futures-io = "0.3"
