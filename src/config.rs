@@ -88,6 +88,11 @@ impl Config {
             return Err("API_KEY must not be empty".to_string());
         }
 
+        let postgres_db_name = required(&get, "POSTGRES_DB_NAME")?;
+        if postgres_db_name.is_empty() {
+            return Err("POSTGRES_DB_NAME must not be empty".to_string());
+        }
+
         let pool_max_size: usize = parsed_or(&get, "POOL_MAX_SIZE", 8)?;
         if pool_max_size == 0 {
             return Err("POOL_MAX_SIZE must be greater than 0".to_string());
@@ -136,7 +141,7 @@ impl Config {
 
             sentry_dsn: required(&get, "SENTRY_DSN")?,
 
-            postgres_db_name: required(&get, "POSTGRES_DB_NAME")?,
+            postgres_db_name,
             postgres_host: required(&get, "POSTGRES_HOST")?,
             postgres_port: required_parsed(&get, "POSTGRES_PORT")?,
             postgres_user: required(&get, "POSTGRES_USER")?,
@@ -202,6 +207,7 @@ mod tests {
             ("POOL_WAIT_TIMEOUT_SECS", "x"),
             ("MAX_SHRINK_RATIO", "2"),
             ("ALLOW_EMPTY_INDEX", "maybe"),
+            ("POSTGRES_DB_NAME", ""),
             ("POSTGRES_PORT", "nope"),
         ] {
             let mut env = base();
