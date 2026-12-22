@@ -125,14 +125,6 @@ pub fn get_meili_client() -> Result<MeiliClient, MeiliError> {
     ))
 }
 
-struct TaskId(u32);
-
-impl AsRef<u32> for TaskId {
-    fn as_ref(&self) -> &u32 {
-        &self.0
-    }
-}
-
 type BoxError = Box<dyn StdError + Send>;
 
 fn boxed<E: StdError + Send + 'static>(err: E) -> BoxError {
@@ -319,7 +311,7 @@ where
         ensure_task_succeeded(task, "add_or_update")?;
 
         for uid in task_uids {
-            let task = meili_client.get_task(TaskId(uid)).await.map_err(boxed)?;
+            let task = meili_client.get_task(uid).await.map_err(boxed)?;
             ensure_task_succeeded(task, "add_or_update")?;
         }
     }
